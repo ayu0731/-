@@ -152,7 +152,7 @@ document.addEventListener('DOMContentLoaded', function () {
   const station = sessionStorage.getItem('station');
 
   // テストモード：trueならテスト用、falseなら本番用
-  const TEST_MODE = true;
+  const TEST_MODE = false;
 
   // 最初の操作で音声を準備する
 document.addEventListener('pointerdown', prepareWarningAudio, {
