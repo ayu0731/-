@@ -1,36 +1,3 @@
-async function playWarningSound() {
-  const message = document.getElementById("message");
-
-  message.textContent = "⚠️ 診断番号が違います！";
-
-  const ctx = new AudioContext();
-  await ctx.resume();
-
-  document.body.classList.add("scan-error-blink");
-
-  for (let i = 0; i < 3; i++) {
-    const osc = ctx.createOscillator();
-
-    osc.frequency.value = 880;
-    osc.connect(ctx.destination);
-
-    const startTime = ctx.currentTime + i * 0.7;
-
-    osc.start(startTime);
-    osc.stop(startTime + 0.3);
-  }
-
-  setTimeout(() => {
-    document.body.classList.remove("scan-error-blink");
-    message.textContent = "";
-    ctx.close();
-  }, 3000);
-}
-
-
-
-
-
 {% extends "base.html" %}
 {% block content %}
 <div class="pick-page scan-page--touch">
@@ -517,16 +484,4 @@ if (TEST_MODE) {
 
 });
 </script>
-{% endblock %}
-  animation: scan-error-blink-animation 0.3s infinite;
-}
-
-@keyframes scan-error-blink-animation {
-  0%, 100% {
-    background-color: white;
-  }
-  50% {
-    background-color: red;
-  }
-}
 {% endblock %}
