@@ -1,0 +1,225 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="formWarning" class="form-warning"></div>
+<div class="page-inner">
+  <div class="card">
+
+    <div id="printedStatus" class="status-box" style="display:none;"></div>
+
+    <!-- 診断番号 -->
+    <div class="touch-form-row" style="padding-top:0;">
+      <div class="touch-label form-label-main">診断番号</div>
+      <input type="text" id="shindanBangoInput" style="flex:1; height:44px; font-size:15px;"
+            autocomplete="off">
+    </div>
+
+    <!-- 筐体・付属品 -->
+    <label class="touch-checkbox-row">
+      <input type="checkbox" id="subItem">
+      <div class="check-label">筐体・付属品</div>
+    </label>
+
+    <!-- オリ -->
+    <div class="touch-form-row">
+      <div class="touch-label">オリ<small>入庫シール枚数</small><div class="issued-info" id="issuedN"></div></div>
+      <div class="touch-counter">
+        <button type="button" data-target="nyukoCount" data-delta="-1">−</button>
+        <input type="number" id="nyukoCount" value="0" min="0" max="99">
+        <button type="button" data-target="nyukoCount" data-delta="1">＋</button>
+      </div>
+    </div>
+
+    <!-- ガラ -->
+    <div class="touch-form-row">
+      <div class="touch-label">ガラ<small>ガラシール枚数</small><div class="issued-info" id="issuedG"></div></div>
+      <div class="touch-counter">
+        <button type="button" data-target="garaireCount" data-delta="-1">−</button>
+        <input type="number" id="garaireCount" value="0" min="0" max="99">
+        <button type="button" data-target="garaireCount" data-delta="1">＋</button>
+      </div>
+    </div>
+
+    <!-- 持BU -->
+    <div class="touch-form-row">
+      <div class="touch-label">持ちBU<small>持ちBUシール枚数</small><div class="issued-info" id="issuedM"></div></div>
+      <div class="touch-counter">
+        <button type="button" data-target="mochibuCount" data-delta="-1">−</button>
+        <input type="number" id="mochibuCount" value="0" min="0" max="99">
+        <button type="button" data-target="mochibuCount" data-delta="1">＋</button>
+      </div>
+    </div>
+
+    <div style="padding: 20px 0 4px;">
+      <button class="btn btn-primary btn-touch" style="width:100%;" id="sendBtn">印刷</button>
+    </div>
+
+  </div>
+</div>
+{% endblock %}
+
+{% block style %}
+.issued-info {
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.form-warning {
+  max-width: 560px;
+  margin: 0 auto 10px;
+  min-height: 20px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #c0392b;
+}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/formCounter.js') }}"></script>
+<script type="module">
+import { appendPrint } from "../static/js/labelPrinter.js";
+import { buildBarcode } from "../static/js/barcode.js";
+
+document.addEventListener('DOMContentLoaded', () => {
+  let currentGroupId = null;
+  let currentShindan = null;
+  let currentStatus  = null;
+
+  const shindanInput  = document.getElementById('shindanBangoInput');
+  const statusBox     = document.getElementById('printedStatus');
+  const formWarning   = document.getElementById('formWarning');
+  const nyukoCount    = document.getElementById('nyukoCount');
+  const garaireCount  = document.getElementById('garaireCount');
+  const mochibuCount  = document.getElementById('mochibuCount');
+  const subItem       = document.getElementById('subItem');
+
+  function showFormWarning(msg) { formWarning.textContent = msg || ''; }
+
+  shindanInput.focus();
+
+  /* ── 診断番号確定（フォーカス離脱＝Blurで確定） ── */
+  shindanInput.addEventListener('blur', async () => {
+    showFormWarning('');
+    // 旧システムのバーコードには中間にスペースが混入しているため全て除去する。
+    const value = shindanInput.value.replace(/\s+/g, '');
+    if (!value) { shindanInput.focus(); return; }
+
+    const res  = await fetch(`/api/resolve_seal_group?value=${encodeURIComponent(value)}`);
+    const data = await res.json();
+    if (data.error) { showFormWarning(data.error); shindanInput.focus(); return; }
+
+    currentGroupId = data.group_id;
+    currentShindan = data.diagnosis_number;
+
+    const sr = await fetch(`/api/seal_status?diagnosis_number=${encodeURIComponent(currentShindan)}`);
+    currentStatus = await sr.json();
+    renderStatus(currentStatus);
+  });
+  // Tab/Enterで確定できるよう、明示的にblurさせる
+  shindanInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' && e.key !== 'Enter') return;
+    e.preventDefault();
+    shindanInput.blur();
+  });
+
+  /* ── 各行の「発行済み：N枚まで → 今回 ◯〜◯」表示（診断番号の確定後・枚数の変更時に更新） ── */
+  const ISSUED_ROWS = [
+    { key: 'nyuko_max', infoId: 'issuedN', input: nyukoCount },
+    { key: 'gara_max',  infoId: 'issuedG', input: garaireCount },
+    { key: 'bu_max',    infoId: 'issuedM', input: mochibuCount },
+  ];
+  function updateIssuedInfo() {
+    ISSUED_ROWS.forEach(({ key, infoId, input }) => {
+      const el = document.getElementById(infoId);
+      if (!currentStatus || currentStatus.error) { el.textContent = ''; return; }
+      const max = currentStatus[key];
+      const cnt = parseInt(input.value || 0);
+      let text = max == null ? '発行済み：なし' : `発行済み：${max}枚まで`;
+      if (cnt > 0) {
+        const start = (max ?? 0) + 1;
+        text += ` → 今回 ${cnt === 1 ? start : `${start}〜${start + cnt - 1}`}`;
+      }
+      el.textContent = text;
+    });
+  }
+  // ＋／−ボタンは formCounter.js が値を書き換えるため、その後に更新する
+  document.querySelectorAll('[data-delta]').forEach(btn => btn.addEventListener('click', () => setTimeout(updateIssuedInfo, 0)));
+  ISSUED_ROWS.forEach(({ input }) => ['input', 'change'].forEach(ev => input.addEventListener(ev, updateIssuedInfo)));
+
+  function renderStatus(data) {
+    if (data.error) { showFormWarning(data.error); statusBox.style.display = 'none'; updateIssuedInfo(); return; }
+    statusBox.style.display = 'block';
+    updateIssuedInfo();
+    statusBox.innerHTML = `
+      <h3>印刷済み状況</h3>
+      <ul>
+        <li>オリ：${data.nyuko_max ?? '未発行'}</li>
+        <li>ガラ：${data.gara_max ?? '未発行'}</li>
+        <li>持ちBU：${data.bu_max ?? '未発行'}</li>
+        ${data.clone_max != null ? `<li>クローン：${data.clone_max}</li>` : ''}
+        ${data.bu_seal_max != null ? `<li>バックアップ：${data.bu_seal_max}</li>` : ''}
+      </ul>
+    `;
+  }
+
+  /* ── 印刷 ── */
+  document.getElementById('sendBtn').addEventListener('click', async () => {
+    showFormWarning('');
+    if (!currentShindan || !currentStatus) { showFormWarning('診断番号を確定してください'); return; }
+
+    const shindan = currentShindan;
+    const status  = currentStatus;
+    let printTargets = [];
+
+    if (subItem.checked) printTargets.push({ item_type: 'K', number: null });
+
+    const nyukoCnt = parseInt(nyukoCount.value || 0);
+    if (nyukoCnt > 0) {
+      const start = (status.nyuko_max ?? 0) + 1;
+      for (let i = 0; i < nyukoCnt; i++) printTargets.push({ item_type: 'N', number: start + i });
+    }
+    const garaCnt = parseInt(garaireCount.value || 0);
+    if (garaCnt > 0) {
+      const start = (status.gara_max ?? 0) + 1;
+      for (let i = 0; i < garaCnt; i++) printTargets.push({ item_type: 'G', number: start + i });
+    }
+    const mochibuCnt = parseInt(mochibuCount.value || 0);
+    if (mochibuCnt > 0) {
+      const start = (status.bu_max ?? 0) + 1;
+      for (let i = 0; i < mochibuCnt; i++) printTargets.push({ item_type: 'M', number: start + i });
+    }
+
+    // 1. DB登録
+    const dbRes = await fetch('/api/append_seals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        diagnosis_number: shindan,
+        seals: printTargets.map(t => ({
+          barcode:   buildBarcode(shindan, t.item_type, t.number),
+          item_type: t.item_type,
+          number:    t.number,
+        }))
+      })
+    });
+    if (!dbRes.ok) {
+      const err = await dbRes.json();
+      showFormWarning('DB登録に失敗しました: ' + (err.error || '不明なエラー'));
+      return;
+    }
+
+    // 2. ラベル印刷
+    await appendPrint(
+      printTargets.map(t => ({ shindan, item_type: t.item_type, no: t.number }))
+    );
+
+    // 別ウィンドウで開かれている場合は閉じる。単独で開かれた場合は index に戻る。
+    if (window.opener && !window.opener.closed) {
+      window.close();
+    } else {
+      window.location.href = '/';
+    }
+  });
+});
+</script>
+{% endblock %}
