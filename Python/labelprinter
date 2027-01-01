@@ -1,0 +1,173 @@
+import { Bpac, PrintOption } from "./bpac/bpacWrapper.js";
+import { Templates } from "./bpac/templates.js";
+
+// デバッグ環境（window.APP_DEBUG、base.htmlで設定）では、bPAC拡張や
+// 実機のラベルプリンタが無くても業務を進められるよう、実際の印刷を行わない。
+function isDebugSkip(label) {
+  if (typeof window === "undefined" || !window.APP_DEBUG) return false;
+  console.log(`[debug] 印刷をスキップしました: ${label}`);
+  return true;
+}
+
+// 実際に印刷が成功した直後に呼び、operation_logsに"print"として記録する。
+// ログ記録自体の失敗で印刷結果の表示を巻き込まないよう、ここでは例外を投げない。
+async function logPrint(code) {
+  const station = sessionStorage.getItem('station');
+  try {
+    await fetch('/api/log_print', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ code, station: station || null }),
+    });
+  } catch (err) {
+    console.error('印刷ログの記録に失敗しました:', err);
+  }
+}
+
+/**
+ * 印刷ジョブの共通処理。
+ *  - 途中でエラーが起きても必ず bpac.end() を呼び、ジョブを開いたままにしない
+ *    （開きっぱなしだと次回以降の印刷が固まる原因になる）
+ *  - 印刷ログは EndPrint 成功後にまとめて記録する
+ *    （PrintOut の成功はスプールに積んだだけで、実際の印刷は EndPrint で行われるため）
+ * task(bpac, printed) の中で、PrintOut が成功したシールの code を printed に push する。
+ */
+async function runPrintJob(jobName, task) {
+  const bpac = new Bpac();
+  await bpac.init();
+  await bpac.start(jobName);
+
+  const printed = [];
+  let taskError = null;
+  try {
+    await task(bpac, printed);
+  } catch (err) {
+    taskError = err;
+  }
+
+  try {
+    await bpac.end();
+  } catch (endErr) {
+    throw taskError || endErr;
+  }
+
+  for (const code of printed) await logPrint(code);
+  if (taskError) throw taskError;
+}
+
+/**
+ * シール発行：入庫伝票シール（記号X）のみを印刷する。
+ * 複数案件をまとめて渡すと、1つの印刷ジョブ内で連続印刷し、
+ * 案件ごとにシールを切らずに出力する（CHAIN オプション）。
+ *
+ * @param {string|string[]} diagnosisNumbers 案件番号（単体または配列）
+ */
+export async function issueDeliveryNotePrint(diagnosisNumbers) {
+  const list = Array.isArray(diagnosisNumbers) ? diagnosisNumbers : [diagnosisNumbers];
+  if (!list.length) return;
+  if (isDebugSkip(`issueDeliveryNotePrint ${list.join(", ")}`)) return;
+
+  // 全案件を1ジョブにまとめ、ラベル間で切らずに連続印刷する
+  await runPrintJob(list[0], async (bpac, printed) => {
+    await bpac.open(Templates.OTHER);
+    // 入庫伝票は記号を付けない（診断番号のみ）
+    for (const dn of list) {
+      await bpac.setText("種類", "入庫伝票");
+      await bpac.setText("番号", dn);
+      await bpac.setText("バーコード", dn);
+      await bpac.print(1, PrintOption.CHAIN);
+      printed.push(dn);
+    }
+  });
+}
+
+/**
+ * 入庫時に印刷する残りのシール一式。
+ * 旧 labelPrint から入庫伝票(X)を除いた一式
+ * （入庫シールN01×2・預かり表S・ガラG01・筐体付属品K）。
+ *
+ * @param {string} diagnosis_number 案件番号
+ */
+export async function receivePrint(diagnosis_number) {
+  if (isDebugSkip(`receivePrint ${diagnosis_number}`)) return;
+
+  await runPrintJob(diagnosis_number, async (bpac, printed) => {
+    // 入庫シール（NYUKO テンプレート）
+    await bpac.open(Templates.NYUKO);
+    await bpac.setText("確保番号", diagnosis_number);
+    await bpac.setText("入庫番号", diagnosis_number + "  N01");
+    await bpac.setText("バーコード", diagnosis_number + "N01");
+    await bpac.print(2);
+    printed.push(diagnosis_number + "N01");
+
+    // その他シール（入庫伝票Xを除く）
+    await bpac.open(Templates.OTHER);
+    await printOther(bpac, "預かり表", diagnosis_number + "S", diagnosis_number);
+    printed.push(diagnosis_number + "S");
+    // 筐体・付属品は記号を付けない（管理対象外・診断番号のみ。ピック画面 pick.html もこの値で読む）
+    await printOther(bpac, "筐体・付属品", diagnosis_number, diagnosis_number);
+    printed.push(diagnosis_number);
+    await printOther(bpac, "ガラ", diagnosis_number + "G01", diagnosis_number);
+    printed.push(diagnosis_number + "G01");
+  });
+}
+
+export async function appendPrint(printTargets) {
+  if (isDebugSkip(`appendPrint ${printTargets.map(t => t.shindan).join(", ")}`)) return;
+
+  await runPrintJob(printTargets[0].shindan, async (bpac, printed) => {
+    for (const { shindan, item_type, no = null, take = 1 } of printTargets) {
+      // K(筐体・付属品)・L(納品メディア)は記号を付けない（管理対象外・診断番号のみ）
+      const printOnly = (item_type === "K" || item_type === "L");
+      const suffix = no !== null ? `${item_type}${String(no).padStart(2, "0")}` : item_type;
+      const code = printOnly ? shindan : (suffix ? shindan + suffix : shindan);
+
+      if (item_type === "N") {
+        await bpac.open(Templates.NYUKO);
+        await bpac.setText("確保番号", shindan);
+        await bpac.setText("入庫番号", shindan + "  " + suffix);
+        await bpac.setText("バーコード", code);
+        await bpac.print(2);
+      } else if (item_type === "G" || item_type === "B") {
+        await bpac.open(Templates.OTHER);
+        const typeMap = { G: "ガラ", B: "バックアップ"};
+        await printOther(bpac, typeMap[item_type], code, shindan, take);
+      } else if (item_type === "C") {
+        await bpac.open(Templates.CLONE);
+        await printOther(bpac, "クローン", code, shindan, take);
+      } else if (item_type === "L") {
+        await bpac.open(Templates.MEDIA);
+        await printMedia(bpac, "納品メディア", code, shindan);
+      } else {
+        const map = {S: "預かり表", X: "入庫伝票", K: "筐体・付属品", M: "持ちBU"};
+        await bpac.open(Templates.OTHER);
+        await printOther(bpac, map[item_type], code, shindan);
+      }
+      printed.push(code);
+    }
+  });
+}
+
+// 「番号」欄の表示用に、診断番号と記号(+連番)の間に半角スペースを2つ入れる。
+// バーコード/QRコードの値には反映しない（読み取り用の実値はスペース無しのまま）。
+function formatNumberDisplay(diagnosisNumber, code) {
+  if (code.length > diagnosisNumber.length && code.startsWith(diagnosisNumber)) {
+    return diagnosisNumber + "  " + code.slice(diagnosisNumber.length);
+  }
+  return code;
+}
+
+// take が2以上（同番号での複数回目の印刷）の場合、"種類" 欄の末尾に take2/take3... を付け加える。
+async function printOther(bpac, type, code, diagnosisNumber = code, take = 1) {
+  await bpac.setText("種類", take > 1 ? `${type} take${take}` : type);
+  await bpac.setText("番号", formatNumberDisplay(diagnosisNumber, code));
+  await bpac.setText("バーコード", code);
+  await bpac.print(1);
+}
+
+async function printMedia(bpac, type, code, diagnosisNumber = code) {
+  await bpac.setText("種類", type);
+  await bpac.setText("番号", formatNumberDisplay(diagnosisNumber, code));
+  await bpac.setText("qrコード", code);
+  await bpac.print(1);
+}
